@@ -324,4 +324,68 @@ func TestStreamLifecycleOnError(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("OnError hook was not triggered")
 	}
+	ch.Close()
+}
+
+// 回归测试：首次建连失败后重试首次成功时，必须触发 OnReady 且不得误触发 OnReconnected。
+func TestStreamLifecycleInitialRetryFiresOnReady(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	var openAttempts int32
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1.0/gateway/connections/open" {
+			if atomic.AddInt32(&openAttempts, 1) == 1 {
+				http.Error(w, "temporary gateway error", http.StatusInternalServerError)
+				return
+			}
+			writeJSON(w, map[string]any{"endpoint": "ws" + strings.TrimPrefix(wsURLBase(w, r), "http"), "ticket": "t-retry"})
+			return
+		}
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	ch := New(Config{ClientID: "ding-test", ClientSecret: "s", APIBase: wsSrv.URL})
+	ch.OnMessage(func(ctx context.Context, m *IncomingMessage, r Reply) error { return nil })
+
+	errCh := make(chan error, 2)
+	readyCh := make(chan struct{}, 2)
+	var reconnectedCount int32
+
+	ch.OnError(func(err error) { errCh <- err })
+	ch.OnReady(func() { readyCh <- struct{}{} })
+	ch.OnReconnected(func() { atomic.AddInt32(&reconnectedCount, 1) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	go func() { _ = ch.Start(ctx) }()
+
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "500") {
+			t.Fatalf("unexpected initial OnError payload: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial OnError hook")
+	}
+
+	select {
+	case <-readyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OnReady after initial dial retry")
+	}
+
+	if got := atomic.LoadInt32(&reconnectedCount); got != 0 {
+		t.Fatalf("expected OnReconnected count 0 on first successful connect, got %d", got)
+	}
+	ch.Close()
 }
