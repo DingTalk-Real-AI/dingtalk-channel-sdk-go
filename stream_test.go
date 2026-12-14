@@ -44,6 +44,7 @@ func TestStreamEndToEnd(t *testing.T) {
 			return
 		}
 		defer c.Close()
+		srvAckCh := make(chan struct{}, 4)
 		go func() {
 			for {
 				var ack frameAck
@@ -53,6 +54,7 @@ func TestStreamEndToEnd(t *testing.T) {
 				ackMu.Lock()
 				gotAcks = append(gotAcks, ack)
 				ackMu.Unlock()
+				srvAckCh <- struct{}{}
 				ackCh <- struct{}{}
 			}
 		}()
@@ -73,7 +75,7 @@ func TestStreamEndToEnd(t *testing.T) {
 		deadline := time.After(3 * time.Second)
 		for i := 0; i < 2; i++ {
 			select {
-			case <-ackCh:
+			case <-srvAckCh:
 			case <-deadline:
 				t.Errorf("timed out waiting for ack %d", i)
 				return
@@ -224,4 +226,102 @@ func TestStreamReconnectOnServerDisconnect(t *testing.T) {
 		t.Fatalf("expected >=2 connections, got %d", n)
 	}
 	ch.Close()
+}
+
+// 回归测试：New() 必须将 LifecycleHooks 注入 streamConn，确保 OnReady/OnDisconnected/OnReconnecting/OnReconnected 正常触发。
+func TestStreamLifecycleHooks(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	var connections int32
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1.0/gateway/connections/open" {
+			writeJSON(w, map[string]any{"endpoint": "ws" + strings.TrimPrefix(wsURLBase(w, r), "http"), "ticket": "t-1"})
+			return
+		}
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		n := atomic.AddInt32(&connections, 1)
+		if n == 1 {
+			_ = c.WriteJSON(frame{Type: "SYSTEM", Headers: map[string]string{"topic": "disconnect", "messageId": "m-d1"}})
+			var ack frameAck
+			_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+			_ = c.ReadJSON(&ack)
+			return
+		}
+		// 保持第二条连接直到客户端关闭
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer wsSrv.Close()
+
+	ch := New(Config{ClientID: "ding-test", ClientSecret: "s", APIBase: wsSrv.URL})
+	ch.OnMessage(func(ctx context.Context, m *IncomingMessage, r Reply) error { return nil })
+
+	readyCh := make(chan struct{}, 2)
+	disconnectedCh := make(chan struct{}, 2)
+	reconnectingCh := make(chan struct{}, 2)
+	reconnectedCh := make(chan struct{}, 2)
+
+	ch.OnReady(func() { readyCh <- struct{}{} })
+	ch.OnDisconnected(func() { disconnectedCh <- struct{}{} })
+	ch.OnReconnecting(func() { reconnectingCh <- struct{}{} })
+	ch.OnReconnected(func() { reconnectedCh <- struct{}{} })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	go func() { _ = ch.Start(ctx) }()
+
+	waitEvent := func(name string, c <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-c:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s hook", name)
+		}
+	}
+
+	waitEvent("OnReady", readyCh)
+	waitEvent("OnDisconnected", disconnectedCh)
+	waitEvent("OnReconnecting", reconnectingCh)
+	waitEvent("OnReconnected", reconnectedCh)
+	ch.Close()
+}
+
+// 回归测试：建连失败时必须触发 OnError 回调。
+func TestStreamLifecycleOnError(t *testing.T) {
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "gateway unavailable", http.StatusInternalServerError)
+	}))
+	defer wsSrv.Close()
+
+	autoReconnect := false
+	ch := New(Config{
+		ClientID:      "ding-test",
+		ClientSecret:  "s",
+		APIBase:       wsSrv.URL,
+		AutoReconnect: &autoReconnect,
+	})
+	ch.OnMessage(func(ctx context.Context, m *IncomingMessage, r Reply) error { return nil })
+
+	errCh := make(chan error, 1)
+	ch.OnError(func(err error) { errCh <- err })
+
+	if err := ch.Start(context.Background()); err == nil {
+		t.Fatal("expected Start to return error on HTTP 500")
+	}
+
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "500") {
+			t.Fatalf("unexpected OnError payload: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnError hook was not triggered")
+	}
 }

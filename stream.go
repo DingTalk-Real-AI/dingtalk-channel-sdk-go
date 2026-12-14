@@ -96,9 +96,9 @@ func (s *streamConn) Run(ctx context.Context) error {
 		if s.connectedOnce {
 			// 成功建立过连接：退避计数归零，下次重连从最小间隔重新开始
 			attempt = 0
+			firstConnect = false
 		}
 		s.connectedOnce = false
-		firstConnect = false
 		if s.isStopped() {
 			return nil
 		}

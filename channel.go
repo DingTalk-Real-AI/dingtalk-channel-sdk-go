@@ -134,6 +134,7 @@ func New(cfg Config) *Channel {
 	ch.pipeline = safety.NewSafetyPipeline(cfg.Safety, pipelineOpts)
 
 	ch.conn = newStreamConn(&ch.cfg, httpc, ch.dispatchFrame)
+	ch.conn.hooks = ch.hooks
 	return ch
 }
 
